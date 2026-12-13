@@ -85,11 +85,16 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
     const readPages = new Map<number, ExtraOcrPage>();
     const ocrImagePages = options.ocrImagePages !== false && !!options.recognizeText;
     const checkCoverage = options.checkOcrCoverage !== false;
-    // Each page by what it holds: a picture without any text layer is read whole; a scan with an OCR
-    // layer and a text page with images are checked for text their layer does not have, and that is
-    // read. Words a layer already has are never added twice.
-    const wholePages = res.pages.filter((p) => p.imageOnly && !p.ocrText && ocrImagePages).map((p) => p.index);
-    const checked = res.pages.filter((p) => checkCoverage && (p.ocrText || (p.hasImages && !p.imageOnly))).map((p) => p.index);
+    const wholePages: number[] = [];
+    const checked: number[] = [];
+    for (const { index, info, hostile, ocrFallback } of res.model.pages) {
+      if (hostile) continue;
+      if (ocrFallback || (info.imageOnly && !info.ocrText)) {
+        if (ocrImagePages) wholePages.push(index);
+      } else if (checkCoverage && (info.ocrText || info.hasImages)) {
+        checked.push(index);
+      }
+    }
     const total = wholePages.length + (options.recognizeText ? checked.length : 0);
     let done = 0;
     const progress = (): void => options.onOcrProgress?.(done, total);
@@ -97,12 +102,13 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
     const wholeRead = new Map<number, number>();
     const readWhole = async (index: number): Promise<void> => {
       try {
-        const read = await readText(oracle, res.runs, index, null, 0, options);
+        // No existing glyphs should suppress words on a page we read in full.
+        const read = await readText(oracle, [], index, null, 0, options);
         const words = read ? read.lines.reduce((n, l) => n + l.length, 0) : 0;
         wholeRead.set(index, words);
         if (read && words > 0) readPages.set(index, { ...read, whole: true });
       } catch {
-        // No canvas in this host, or the host OCR failed: the page stays a picture the card lists.
+        // No canvas in this host, or the host OCR failed: the page stays unredactable.
       }
       done++;
       progress();
@@ -227,7 +233,7 @@ const MIN_WHOLE_PAGE_WORDS = 3;
 /**
  * Read text a page's layer does not have with the host's OCR: render the page at READ_DPI, hand
  * over the region around the missing `lines` (grown by an em) or, with `lines` null, the whole page
- * (a picture without any text layer); keep the words that do not lie under the layer's own glyphs
+ * (no usable text layer); keep the words that do not lie under the layer's own glyphs
  * (its OCR glyphs, or with `allText` every glyph of a text page), and turn them into glyphs in user
  * space (letters at the boxes the OCR gives, origins on the line's baseline).
  */

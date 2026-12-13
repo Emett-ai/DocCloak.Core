@@ -383,17 +383,72 @@ describe('text the extractors could miss', () => {
     expect(result.rasterizedPages).toEqual([0]);
   });
 
-  it('a composite font without ToUnicode is unredactable even though pdf.js shows glyph ids as characters', async () => {
+  async function pdfWithoutToUnicode(): Promise<Uint8Array> {
     const doc = await newDoc();
     const lib = await doc.embedFont(new Uint8Array(readFileSync(join(FONTS, 'LiberationSans-Regular.ttf'))), { subset: false });
-    doc.addPage([400, 200]).drawText('Jan Kowalski', { x: 40, y: 100, size: 14, font: lib });
+    // The simple font on page one also lacks ToUnicode, but is perfectly readable.
+    doc.addPage([400, 200]).drawText('Cover page', { x: 40, y: 100, size: 14 });
+    doc.addPage([400, 200]).drawText('Client Jan Kowalski', { x: 40, y: 100, size: 14, font: lib });
     const first = await PDFDocument.load(await doc.save({ useObjectStreams: false }), { updateMetadata: false });
     for (const [, obj] of first.context.enumerateIndirectObjects()) {
       const dict = obj as PDFDict;
       if (typeof dict.get === 'function' && dict.get(PDFName.of('Subtype'))?.toString() === '/Type0') dict.delete(PDFName.of('ToUnicode'));
     }
-    const extraction = await readPdf(await first.save({ useObjectStreams: false }), { assets: ASSETS });
-    expect(extraction.unredactable.map((u) => u.kind)).toEqual(['undecodable-text']);
+    return first.save({ useObjectStreams: false });
+  }
+
+  it('keeps undecodable text blocked when whole-page OCR is unavailable or unsuccessful', async () => {
+    const bytes = await pdfWithoutToUnicode();
+    const canvasFactory = await nodeCanvasFactory();
+    const options = { assets: ASSETS, canvasFactory };
+    for (const ocr of [
+      {},
+      { recognizeText: async () => [] },
+      { recognizeText: async () => { throw new Error('OCR failed'); } },
+    ]) {
+      const extraction = await readPdf(bytes, { ...options, ...ocr });
+      expect(extraction.unredactable.map((u) => u.kind)).toEqual(['undecodable-text']);
+      await expect(writeAnonymizedPdfWithReport(extraction, [])).rejects.toMatchObject({ code: 'unredactable-parts' });
+    }
+  });
+
+  it('replaces only the undecodable layer with OCR and exports it as a searchable scan even without edits', async () => {
+    const canvasFactory = await nodeCanvasFactory();
+    if (!canvasFactory) return;
+    const options = { assets: ASSETS, canvasFactory };
+    const bytes = await pdfWithoutToUnicode();
+    let calls = 0;
+    const recognizeText = async () => {
+      calls++;
+      return [{
+        baseline: { x0: 167, y0: 417, x1: 678, y1: 417 },
+        words: [
+          { text: 'Client', bbox: { x0: 167, y0: 375, x1: 316, y1: 418 } },
+          { text: 'Jan', bbox: { x0: 333, y0: 375, x1: 427, y1: 418 } },
+          { text: 'Kowalski', bbox: { x0: 443, y0: 375, x1: 678, y1: 418 } },
+        ],
+      }];
+    };
+    const disabled = await readPdf(bytes, { ...options, recognizeText, ocrImagePages: false });
+    expect(calls).toBe(0);
+    expect(disabled.unredactable.map((u) => u.kind)).toEqual(['undecodable-text']);
+
+    const extraction = await readPdf(bytes, { ...options, recognizeText });
+    expect(calls).toBe(1);
+    expect(extraction.plainText.trim().replace(/\s+/g, ' ')).toBe('Cover page Client Jan Kowalski');
+    expect(extraction.unredactable).toEqual([]);
+    expect(extraction.rasterOnlyPages).toEqual([]);
+    expect(extraction.pages[1].ocrWholePage).toBe(3);
+
+    for (const edits of [[], spans(extraction.plainText, 'Jan Kowalski', '[PERSON_1]')]) {
+      const result = await writeAnonymizedPdfWithReport(extraction, edits, [], options);
+      expect(result.scanPages).toEqual([1]);
+      expect(result.rasterizedPages).toEqual([]);
+      const after = await readPdf(new Uint8Array(await result.blob.arrayBuffer()), { assets: ASSETS });
+      expect(after.pages[0].hasImages).toBe(false);
+      expect(after.pages[1].ocrText).toBe(true);
+      expect(after.plainText.trim().replace(/\s+/g, ' ')).toBe(edits.length ? 'Cover page Client [PERSON_1]' : 'Cover page Client Jan Kowalski');
+    }
   });
 });
 
