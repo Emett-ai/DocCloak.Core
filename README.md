@@ -358,6 +358,8 @@ the page stays as it is; otherwise every word read is kept, the unsure ones
 too (`PdfPageInfo.ocrWholePage` gives the count).
 On undecodable pages, one or two words suffice if one scores at least 90%.
 OCR must reproduce all visible, readable native text at its original position.
+It must also cover visible glyphs the font cannot decode. DocCloak retries
+missed regions once and keeps the page blocked if any remain uncovered.
 Recovered pages are exported as searchable scans even without edits.
 A page read this way is handled as a scan with an OCR layer, so a file can
 mix vector text pages, OCR scans and pictures, each redacted its own way. Text

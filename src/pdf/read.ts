@@ -10,11 +10,11 @@
 import { DEFAULT_MAX_BYTES, extractPdf, hasGarbage, type PageRecord } from './extract.ts';
 import { UnsupportedDocumentError } from '../dom/errors.ts';
 import { normalizeForCompare, openWithOracle } from './oracle.ts';
-import { findTextWithoutOcr, ocrGlyphBoxes } from './coverage.ts';
+import { findTextWithoutOcr, missingGlyphLines, ocrGlyphBoxes } from './coverage.ts';
 import { applyPdfEdits } from './edits.ts';
-import type { ExtraOcrPage, ExtraOcrWord, GlyphRun, PdfAssetPaths, PdfEdits, PdfPageInfo, PdfReadOptions, RemovedPart } from './types.ts';
+import type { ExtraOcrPage, ExtraOcrWord, GlyphRun, PdfAssetPaths, PdfEdits, PdfPageInfo, PdfReadOptions, RecognizedLine, RemovedPart } from './types.ts';
 import type { OracleDocument } from './oracle.ts';
-import type { MissingLine } from './coverage.ts';
+import type { MissingLine, PxBox } from './coverage.ts';
 import type { UnredactablePart } from '../dom/errors.ts';
 
 export interface PdfExtraction {
@@ -227,22 +227,25 @@ const MIN_SHORT_TEXT_CONFIDENCE = 90;
 const OCR_POSITION_TOLERANCE_EM = 0.6;
 
 /** A readable native run must still be present at the same place. Finding the name elsewhere is not enough. */
-function coversNativeText(runs: GlyphRun[], page: number, lines: ExtraOcrWord[][]): boolean {
+function coversNativeText(runs: GlyphRun[], lines: ExtraOcrWord[][]): boolean {
   // Each character of an expanded ligature still points to the same glyph.
   function index<T extends { unicode: string }>(glyphs: T[]) {
-    const chars = glyphs.map((g) => normalizeForCompare(g.unicode));
+    const chars = glyphs.map((g) => normalizeForCompare(g.unicode).normalize('NFD'));
     const positions = glyphs.flatMap((g, i) => Array<T>(chars[i].length).fill(g));
     return { text: chars.join(''), positions };
   }
   const ocr = index(lines.flat().flatMap((word) => word.glyphs));
   for (const run of runs) {
-    if (run.page !== page || run.hidden) continue;
     const native = index(run.glyphs.filter((g) => g.unicode && !hasGarbage(g.unicode)));
     if (!native.text) continue;
-    const samePosition = (at: number) => native.positions.every((g, i) => {
-      const o = ocr.positions[at + i];
-      return Math.hypot(o.x - g.x, o.y - g.y) <= OCR_POSITION_TOLERANCE_EM * g.fontSize;
-    });
+    // A match must not stop between a letter and its accent (Andre vs André).
+    const samePosition = (at: number) => {
+      if (/\p{M}/u.test(ocr.text[at + native.text.length] ?? '')) return false;
+      return native.positions.every((g, i) => {
+        const o = ocr.positions[at + i];
+        return Math.hypot(o.x - g.x, o.y - g.y) <= OCR_POSITION_TOLERANCE_EM * g.fontSize;
+      });
+    };
     let at = ocr.text.indexOf(native.text);
     while (at >= 0 && !samePosition(at)) at = ocr.text.indexOf(native.text, at + 1);
     if (at < 0) return false;
@@ -265,13 +268,14 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], record: PageRe
   // only OCR text is junk looks covered, so it is never reported missing itself.
   const growX = emPx * k;
   const growY = 2.5 * emPx * k;
-  const region = lines === null ? { x0: 0, y0: 0, x1: page.widthPx, y1: page.heightPx } : {
+  const initial = lines === null ? { x0: 0, y0: 0, x1: page.widthPx, y1: page.heightPx } : {
     x0: Math.max(0, Math.floor(Math.min(...lines.map((l) => l.x0)) * k - growX)),
     y0: Math.max(0, Math.floor(Math.min(...lines.map((l) => l.y0)) * k - growY)),
     x1: Math.min(page.widthPx, Math.ceil(Math.max(...lines.map((l) => l.x1)) * k + growX)),
     y1: Math.min(page.heightPx, Math.ceil(Math.max(...lines.map((l) => l.y1)) * k + growY)),
   };
-  const read = await options.recognizeText!(page.canvas.canvas, region, READ_DPI);
+  const recognize = (region: PxBox) => options.recognizeText!(page.canvas.canvas, region, READ_DPI);
+  const read = await recognize(initial);
   if (lines === null) {
     // Confidence decides whether the picture holds text; once it does, every word read is kept:
     // Tesseract is least sure of elided words ("d'avril", "d'actions"), and a word left out can be
@@ -317,7 +321,8 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], record: PageRe
   const up = unit([ux - ox, uy - oy]);
   const userPerPx = Math.hypot(rx - ox, ry - oy);
   const out: ExtraOcrWord[][] = [];
-  for (const line of read) {
+  const wordBoxes: PxBox[] = [];
+  function addLine(line: RecognizedLine, region: PxBox) {
     const words: ExtraOcrWord[] = [];
     const baselineAt = (px: number): number => {
       const { x0, y0, x1, y1 } = line.baseline;
@@ -326,10 +331,12 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], record: PageRe
     // The line's text size: its tallest letters (capitals and ascenders reach about 0.72 em) over the baseline.
     const tops = line.words.map((w) => baselineAt(w.bbox.x0) - w.bbox.y0).filter((h) => h > 0).sort((p, q) => p - q);
     const sizePx = tops.length > 0 ? tops[tops.length - 1] / 0.72 : 0;
-    if (!(sizePx > 0)) continue;
+    if (!(sizePx > 0)) return;
     for (const w of line.words) {
       const box = { x0: w.bbox.x0 + region.x0, y0: w.bbox.y0 + region.y0, x1: w.bbox.x1 + region.x0, y1: w.bbox.y1 + region.y0 };
-      if (alreadyThere(box, w.text)) continue;
+      if (alreadyThere(box, w.text) || !w.text.trim()) continue;
+      if (region !== initial && wordBoxes.some((b) => b.x0 < box.x1 && b.x1 > box.x0 && b.y0 < box.y1 && b.y1 > box.y0)) continue;
+      if (record.ocrFallback) wordBoxes.push(box);
       const letters = (w.symbols && w.symbols.length > 0 ? w.symbols : [...w.text].map((ch, i, all) => ({
         text: ch,
         bbox: { x0: w.bbox.x0 + ((w.bbox.x1 - w.bbox.x0) * i) / all.length, y0: w.bbox.y0, x1: w.bbox.x0 + ((w.bbox.x1 - w.bbox.x0) * (i + 1)) / all.length, y1: w.bbox.y1 },
@@ -342,10 +349,37 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], record: PageRe
       });
       words.push({ glyphs, size: sizePx * userPerPx, dir, up });
     }
-    if (words.length > 0) out.push(words);
+    if (!words.length) return;
+    // Insert a recovered heading before the body, preserving the OCR's own reading order.
+    const next = region === initial ? -1 : out.findIndex(([word]) => {
+      const { x, y } = word.glyphs[0];
+      return b * x + d * y + f > line.baseline.y0 + region.y0;
+    });
+    if (next < 0) out.push(words);
+    else out.splice(next, 0, words);
   }
-  // When pdf.js returned glyph IDs, the actual native glyphs are in ownRuns.
-  if (record.ocrFallback && !coversNativeText(record.ownRuns ?? runs, pageIndex, out)) return null;
+  for (const line of read) addLine(line, initial);
+  if (record.ocrFallback) {
+    // When pdf.js returned glyph IDs, the actual native glyphs are in ownRuns.
+    const native = (record.ownRuns ?? runs).filter((r) => r.page === pageIndex && !r.hidden);
+    if (!coversNativeText(native, out)) return null;
+
+    // Unmapped glyphs have no spelling to compare. Require a word at each visible location.
+    const { boxes, emPx } = ocrGlyphBoxes(native, pageIndex, page.transform, true, (s) => !s || hasGarbage(s));
+    const visible = boxes.filter((b) => b.x1 > 0 && b.y1 > 0 && b.x0 < page.widthPx && b.y0 < page.heightPx);
+    const gaps = () => missingGlyphLines(visible, wordBoxes, emPx);
+    // Whole-page segmentation can skip isolated headings and page numbers. Retry each gap once.
+    const missing = gaps();
+    for (const gap of missing) {
+      const pad = (gap.y1 - gap.y0) / 3;
+      const crop = {
+        x0: Math.max(0, Math.floor(gap.x0 - pad)), y0: Math.max(0, Math.floor(gap.y0 - pad)),
+        x1: Math.min(page.widthPx, Math.ceil(gap.x1 + pad)), y1: Math.min(page.heightPx, Math.ceil(gap.y1 + pad)),
+      };
+      for (const line of await recognize(crop)) addLine(line, crop);
+    }
+    if (missing.length && gaps().length) return null;
+  }
   return { page: pageIndex, lines: out };
 }
 

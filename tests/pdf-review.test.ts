@@ -401,10 +401,10 @@ describe('text the extractors could miss', () => {
   }
 
   // Word bounds on the page rendered at 300 dpi.
-  function line(y: number, words: [string, number, number][]) {
+  function line(y: number, words: [string, number, number][], confidence?: number) {
     return {
       baseline: { x0: 167, y0: y, x1: 678, y1: y },
-      words: words.map(([text, x0, x1]) => ({ text, bbox: { x0, y0: y - 42, x1, y1: y + 1 } })),
+      words: words.map(([text, x0, x1]) => ({ text, confidence, bbox: { x0, y0: y - 42, x1, y1: y + 1 } })),
     };
   }
   const title = line(417, [['Client', 167, 316], ['Jan', 333, 427], ['Kowalski', 443, 678]]);
@@ -427,6 +427,29 @@ describe('text the extractors could miss', () => {
     const ex = await read(title, footer('Kowalski'));
     expect(ex.unredactable).toEqual([]);
     expect(ex.plainText.match(/Jan Kowalski/g)).toHaveLength(2);
+  });
+
+  it.skipIf(!ocrOptions.canvasFactory)('requires the undecodable title even when OCR confidently reads the footer', async () => {
+    const bytes = await pdfWithoutToUnicode('Jan Kowalski', 'Kowalski');
+    const footer = line(667, [['Kowalski', 333, 568]], 95);
+    const read = (retry: boolean) => readPdf(bytes, {
+      ...ocrOptions, recognizeText: async (_, { x0, y0 }) => {
+        if (!x0 && !y0) return [footer];
+        return retry ? [line(417 - y0, [['Jan', 167 - x0, 261 - x0], ['Kowalski', 277 - x0, 512 - x0]])] : [];
+      },
+    });
+    await expectBlocked(await read(false));
+    const ex = await read(true);
+    expect(ex.unredactable).toEqual([]);
+    expect(ex.plainText.trim().endsWith('Jan Kowalski\nKowalski')).toBe(true);
+  });
+
+  it.skipIf(!ocrOptions.canvasFactory)('matches a separate accent without accepting a missing one', async () => {
+    const read = async (name: string) => readPdf(await pdfWithoutToUnicode('Client Jan Kowalski', name), {
+      ...ocrOptions, recognizeText: async () => [title, line(667, [['Andre\u0301', 333, 489]])],
+    });
+    expect((await read('André')).unredactable).toEqual([]);
+    await expectBlocked(await read('Andre'));
   });
 
   it.skipIf(!ocrOptions.canvasFactory).each([1, 2])('requires high OCR confidence for %i words of undecodable text', async (count) => {
