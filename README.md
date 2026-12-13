@@ -356,12 +356,9 @@ picture (no text layer at all) is read whole with Tesseract's automatic
 segmentation. With fewer than three words read at 30 % confidence or more
 the page stays as it is; otherwise every word read is kept, the unsure ones
 too (`PdfPageInfo.ocrWholePage` gives the count).
-When the text layer is undecodable, whole-page OCR can also recover one
-or two words if at least one has an explicit confidence of 90% or more.
-OCR must reproduce any readable, visible native text at its original
-position. Otherwise the page stays flagged as `undecodable-text`. On
-success the OCR layer replaces the original and the page is exported as
-a searchable scan even without edits.
+On undecodable pages, one or two words suffice if one scores at least 90%.
+OCR must reproduce all visible, readable native text at its original position.
+Recovered pages are exported as searchable scans even without edits.
 A page read this way is handled as a scan with an OCR layer, so a file can
 mix vector text pages, OCR scans and pictures, each redacted its own way. Text
 pages with images get the same coverage check, with the page's own glyphs

@@ -85,16 +85,10 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
     const readPages = new Map<number, ExtraOcrPage>();
     const ocrImagePages = options.ocrImagePages !== false && !!options.recognizeText;
     const checkCoverage = options.checkOcrCoverage !== false;
-    const wholePages: number[] = [];
-    const checked: number[] = [];
-    for (const { index, info, hostile, ocrFallback } of res.model.pages) {
-      if (hostile) continue;
-      if (ocrFallback || (info.imageOnly && !info.ocrText)) {
-        if (ocrImagePages) wholePages.push(index);
-      } else if (checkCoverage && (info.ocrText || info.hasImages)) {
-        checked.push(index);
-      }
-    }
+    const pages = res.model.pages.filter((p) => !p.hostile);
+    const needsWholePage = (p: PageRecord) => p.ocrFallback === 'needed' || (p.info.imageOnly && !p.info.ocrText);
+    const wholePages = pages.filter((p) => ocrImagePages && needsWholePage(p)).map((p) => p.index);
+    const checked = pages.filter((p) => checkCoverage && !needsWholePage(p) && (p.info.ocrText || p.info.hasImages)).map((p) => p.index);
     const total = wholePages.length + (options.recognizeText ? checked.length : 0);
     let done = 0;
     const progress = (): void => options.onOcrProgress?.(done, total);
@@ -234,18 +228,13 @@ const OCR_POSITION_TOLERANCE_EM = 0.6;
 
 /** A readable native run must still be present at the same place. Finding the name elsewhere is not enough. */
 function coversNativeText(runs: GlyphRun[], page: number, lines: ExtraOcrWord[][]): boolean {
-  // Keep the glyph behind each character when ignoring spaces and expanding ligatures.
-  const index = <T extends { unicode: string }>(glyphs: T[]) => {
-    const positions: T[] = [];
-    let text = '';
-    for (const g of glyphs) {
-      const chars = normalizeForCompare(g.unicode);
-      text += chars;
-      for (let i = 0; i < chars.length; i++) positions.push(g);
-    }
-    return { text, positions };
-  };
-  const ocr = index(lines.flatMap((line) => line.flatMap((w) => w.glyphs)));
+  // Each character of an expanded ligature still points to the same glyph.
+  function index<T extends { unicode: string }>(glyphs: T[]) {
+    const chars = glyphs.map((g) => normalizeForCompare(g.unicode));
+    const positions = glyphs.flatMap((g, i) => Array<T>(chars[i].length).fill(g));
+    return { text: chars.join(''), positions };
+  }
+  const ocr = index(lines.flat().flatMap((word) => word.glyphs));
   for (const run of runs) {
     if (run.page !== page || run.hidden) continue;
     const native = index(run.glyphs.filter((g) => g.unicode && !hasGarbage(g.unicode)));
