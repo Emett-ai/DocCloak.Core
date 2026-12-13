@@ -144,17 +144,19 @@ function groupLines(shapes: Shape[], emPx: number): MissingLine[] {
 /**
  * Pixel boxes of every OCR glyph on `page` (runs marked `ocr`; with `allText`, every glyph of the
  * page's text layer), from 0.3 em below the baseline to 0.9 em above it, through the render
- * transform [a b c d e f]; and the median glyph size in pixels (the page's text size, the scale
- * every rule above is measured in).
+ * transform [a b c d e f]. Use the median OCR glyph size in pixels for the coverage rules,
+ * falling back to the text layer's median when the page has no OCR glyphs.
  */
 export function ocrGlyphBoxes(runs: GlyphRun[], page: number, transform: number[], allText = false): { boxes: PxBox[]; chars: string[]; emPx: number } {
   const [a, b, c, d, e, f] = transform;
   const scale = Math.hypot(a, b) || 1;
   const boxes: PxBox[] = [];
   const chars: string[] = [];
-  const sizes: number[] = [];
+  const ocrSizes: number[] = [];
+  const textSizes: number[] = [];
   for (const run of runs) {
     if (run.page !== page || run.space || (!allText && !run.ocr)) continue;
+    const runSizes = run.ocr ? ocrSizes : textSizes;
     const exLen = Math.hypot(run.emX[0], run.emX[1]) || 1;
     const eyLen = Math.hypot(run.emY[0], run.emY[1]) || 1;
     const ux = run.emX[0] / exLen;
@@ -175,9 +177,11 @@ export function ocrGlyphBoxes(runs: GlyphRun[], page: number, transform: number[
       }
       boxes.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) });
       chars.push(g.unicode);
-      sizes.push(g.fontSize * scale);
+      runSizes.push(g.fontSize * scale);
     }
   }
+  // Large native headings on a scan must not raise the minimum size of missing print.
+  const sizes = ocrSizes.length ? ocrSizes : textSizes;
   sizes.sort((p, q) => p - q);
   return { boxes, chars, emPx: sizes[sizes.length >> 1] ?? 0 };
 }
