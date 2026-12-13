@@ -383,12 +383,14 @@ describe('text the extractors could miss', () => {
     expect(result.rasterizedPages).toEqual([0]);
   });
 
-  async function pdfWithoutToUnicode(): Promise<Uint8Array> {
+  async function pdfWithoutToUnicode(title = 'Client Jan Kowalski', footer?: string): Promise<Uint8Array> {
     const doc = await newDoc();
     const lib = await doc.embedFont(new Uint8Array(readFileSync(join(FONTS, 'LiberationSans-Regular.ttf'))), { subset: false });
     // The simple font on page one also lacks ToUnicode, but is perfectly readable.
     doc.addPage([400, 200]).drawText('Cover page', { x: 40, y: 100, size: 14 });
-    doc.addPage([400, 200]).drawText('Client Jan Kowalski', { x: 40, y: 100, size: 14, font: lib });
+    const page = doc.addPage([400, 200]);
+    page.drawText(title, { x: 40, y: 100, size: 14, font: lib });
+    if (footer) page.drawText(footer, { x: 80, y: 40, size: 14, font: await doc.embedFont(StandardFonts.Helvetica) });
     const first = await PDFDocument.load(await doc.save({ useObjectStreams: false }), { updateMetadata: false });
     for (const [, obj] of first.context.enumerateIndirectObjects()) {
       const dict = obj as PDFDict;
@@ -396,6 +398,60 @@ describe('text the extractors could miss', () => {
     }
     return first.save({ useObjectStreams: false });
   }
+
+  // The title and the readable footer at 300 dpi.
+  function ocrLine(y: number) {
+    return {
+      baseline: { x0: 167, y0: y, x1: 678, y1: y },
+      words: [
+        { text: 'Client', bbox: { x0: 167, y0: y - 42, x1: 316, y1: y + 1 } },
+        { text: 'Jan', bbox: { x0: 333, y0: y - 42, x1: 427, y1: y + 1 } },
+        { text: 'Kowalski', bbox: { x0: 443, y0: y - 42, x1: 678, y1: y + 1 } },
+      ],
+    };
+  }
+
+  it('requires OCR to preserve the readable name at its own position on a mixed page', async () => {
+    const canvasFactory = await nodeCanvasFactory();
+    if (!canvasFactory) return;
+    const bytes = await pdfWithoutToUnicode('Client Jan Kowalski', 'Jan Kowalski');
+    const title = ocrLine(417);
+    const footer = ocrLine(667);
+    footer.words.shift();
+    const wrong = { ...footer, words: [footer.words[0], { ...footer.words[1], text: 'Kowaiski' }] };
+    for (const lines of [[title], [title, title], [title, wrong]]) {
+      const ex = await readPdf(bytes, { assets: ASSETS, canvasFactory, recognizeText: async () => lines });
+      expect(ex.unredactable.map((u) => u.kind)).toEqual(['undecodable-text']);
+      expect(ex.plainText).toContain('Jan Kowalski');
+      expect(ex.extraOcr).toBeUndefined();
+      await expect(writeAnonymizedPdfWithReport(ex, [])).rejects.toMatchObject({ code: 'unredactable-parts' });
+    }
+    const ex = await readPdf(bytes, { assets: ASSETS, canvasFactory, recognizeText: async () => [title, footer] });
+    expect(ex.unredactable).toEqual([]);
+    expect(ex.plainText.match(/Jan Kowalski/g)).toHaveLength(2);
+  });
+
+  it('accepts one or two words on an undecodable text page only with high OCR confidence', async () => {
+    const canvasFactory = await nodeCanvasFactory();
+    if (!canvasFactory) return;
+    for (const count of [1, 2]) {
+      const line = ocrLine(417);
+      const words = line.words.slice(0, count);
+      const text = words.map((w) => w.text).join(' ');
+      const bytes = await pdfWithoutToUnicode(text);
+      const read = (confidence?: number) => readPdf(bytes, {
+        assets: ASSETS, canvasFactory,
+        recognizeText: async () => [{ ...line, words: words.map((w) => ({ ...w, confidence })) }],
+      });
+      for (const confidence of [undefined, 89]) {
+        expect((await read(confidence)).unredactable.map((u) => u.kind)).toEqual(['undecodable-text']);
+      }
+      const ex = await read(90);
+      expect(ex.unredactable).toEqual([]);
+      expect(ex.plainText.trim().endsWith(text)).toBe(true);
+      expect(ex.pages[1].ocrWholePage).toBe(count);
+    }
+  });
 
   it('keeps undecodable text blocked when whole-page OCR is unavailable or unsuccessful', async () => {
     const bytes = await pdfWithoutToUnicode();
@@ -420,14 +476,7 @@ describe('text the extractors could miss', () => {
     let calls = 0;
     const recognizeText = async () => {
       calls++;
-      return [{
-        baseline: { x0: 167, y0: 417, x1: 678, y1: 417 },
-        words: [
-          { text: 'Client', bbox: { x0: 167, y0: 375, x1: 316, y1: 418 } },
-          { text: 'Jan', bbox: { x0: 333, y0: 375, x1: 427, y1: 418 } },
-          { text: 'Kowalski', bbox: { x0: 443, y0: 375, x1: 678, y1: 418 } },
-        ],
-      }];
+      return [ocrLine(417)];
     };
     const disabled = await readPdf(bytes, { ...options, recognizeText, ocrImagePages: false });
     expect(calls).toBe(0);

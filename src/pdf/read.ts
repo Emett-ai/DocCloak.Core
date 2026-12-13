@@ -7,9 +7,9 @@
  * a stale extraction can never be applied to different bytes.
  */
 
-import { DEFAULT_MAX_BYTES, extractPdf } from './extract.ts';
+import { DEFAULT_MAX_BYTES, extractPdf, hasGarbage, type PageRecord } from './extract.ts';
 import { UnsupportedDocumentError } from '../dom/errors.ts';
-import { openWithOracle } from './oracle.ts';
+import { normalizeForCompare, openWithOracle } from './oracle.ts';
 import { findTextWithoutOcr, ocrGlyphBoxes } from './coverage.ts';
 import { applyPdfEdits } from './edits.ts';
 import type { ExtraOcrPage, ExtraOcrWord, GlyphRun, PdfAssetPaths, PdfEdits, PdfPageInfo, PdfReadOptions, RemovedPart } from './types.ts';
@@ -102,8 +102,7 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
     const wholeRead = new Map<number, number>();
     const readWhole = async (index: number): Promise<void> => {
       try {
-        // No existing glyphs should suppress words on a page we read in full.
-        const read = await readText(oracle, [], index, null, 0, options);
+        const read = await readText(oracle, res.runs, res.model.pages[index], null, 0, options);
         const words = read ? read.lines.reduce((n, l) => n + l.length, 0) : 0;
         wholeRead.set(index, words);
         if (read && words > 0) readPages.set(index, { ...read, whole: true });
@@ -124,7 +123,7 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
         if (lines.length > 0) {
           missing.set(index, lines.length);
           if (options.recognizeText) {
-            const read = await readText(oracle, res.runs, index, lines, emPx, options, allText);
+            const read = await readText(oracle, res.runs, res.model.pages[index], lines, emPx, options, allText);
             if (read && read.lines.length > 0) readPages.set(index, read);
           }
         }
@@ -229,6 +228,38 @@ function similarity(a: string, b: string): number {
 const MIN_WHOLE_PAGE_CONFIDENCE = 30;
 /** A page read whole counts as text when it gives at least this many such words of two or more letters or digits. */
 const MIN_WHOLE_PAGE_WORDS = 3;
+const MIN_SHORT_TEXT_CONFIDENCE = 90;
+/** Allow for the difference between OCR ink boxes and PDF glyph origins, relative to font size. */
+const OCR_POSITION_TOLERANCE_EM = 0.6;
+
+/** A readable native run must still be present at the same place. Finding the name elsewhere is not enough. */
+function coversNativeText(runs: GlyphRun[], page: number, lines: ExtraOcrWord[][]): boolean {
+  // Keep the glyph behind each character when ignoring spaces and expanding ligatures.
+  const index = <T extends { unicode: string }>(glyphs: T[]) => {
+    const positions: T[] = [];
+    let text = '';
+    for (const g of glyphs) {
+      const chars = normalizeForCompare(g.unicode);
+      text += chars;
+      for (let i = 0; i < chars.length; i++) positions.push(g);
+    }
+    return { text, positions };
+  };
+  const ocr = index(lines.flatMap((line) => line.flatMap((w) => w.glyphs)));
+  for (const run of runs) {
+    if (run.page !== page || run.hidden) continue;
+    const native = index(run.glyphs.filter((g) => g.unicode && !hasGarbage(g.unicode)));
+    if (!native.text) continue;
+    const samePosition = (at: number) => native.positions.every((g, i) => {
+      const o = ocr.positions[at + i];
+      return Math.hypot(o.x - g.x, o.y - g.y) <= OCR_POSITION_TOLERANCE_EM * g.fontSize;
+    });
+    let at = ocr.text.indexOf(native.text);
+    while (at >= 0 && !samePosition(at)) at = ocr.text.indexOf(native.text, at + 1);
+    if (at < 0) return false;
+  }
+  return true;
+}
 
 /**
  * Read text a page's layer does not have with the host's OCR: render the page at READ_DPI, hand
@@ -237,7 +268,8 @@ const MIN_WHOLE_PAGE_WORDS = 3;
  * (its OCR glyphs, or with `allText` every glyph of a text page), and turn them into glyphs in user
  * space (letters at the boxes the OCR gives, origins on the line's baseline).
  */
-async function readText(oracle: OracleDocument, runs: GlyphRun[], pageIndex: number, lines: MissingLine[] | null, emPx: number, options: PdfReadOptions, allText = false): Promise<ExtraOcrPage | null> {
+async function readText(oracle: OracleDocument, runs: GlyphRun[], record: PageRecord, lines: MissingLine[] | null, emPx: number, options: PdfReadOptions, allText = false): Promise<ExtraOcrPage | null> {
+  const pageIndex = record.index;
   const k = READ_DPI / COVERAGE_DPI;
   const page = await oracle.render(pageIndex, READ_DPI / 72, options.canvasFactory);
   // The region holds the missing lines and, above and below, the rows next to them: a row whose
@@ -255,10 +287,15 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], pageIndex: num
     // Confidence decides whether the picture holds text; once it does, every word read is kept:
     // Tesseract is least sure of elided words ("d'avril", "d'actions"), and a word left out can be
     // neither found nor covered.
-    const sure = read.reduce((n, l) => n + l.words.filter((w) => (w.confidence ?? 100) >= MIN_WHOLE_PAGE_CONFIDENCE && letters(w.text).length >= 2).length, 0);
-    if (sure < MIN_WHOLE_PAGE_WORDS) return null;
+    const words = read.flatMap((l) => l.words).filter((w) => letters(w.text).length >= 2);
+    const sure = words.filter((w) => (w.confidence ?? 100) >= MIN_WHOLE_PAGE_CONFIDENCE).length;
+    // A picture may be noise. An undecodable page is known to contain text, even a single name.
+    const shortText = record.ocrFallback && words.length < MIN_WHOLE_PAGE_WORDS
+      && words.some((w) => (w.confidence ?? 0) >= MIN_SHORT_TEXT_CONFIDENCE);
+    if (sure < MIN_WHOLE_PAGE_WORDS && !shortText) return null;
   }
-  const { boxes, chars } = ocrGlyphBoxes(runs, pageIndex, page.transform, allText);
+  // Nothing from the old layer should suppress words on a page we read in full.
+  const { boxes, chars } = ocrGlyphBoxes(lines === null ? [] : runs, pageIndex, page.transform, allText);
   // A word the layer already has (its glyphs lie under the word and spell about the same) is not
   // added twice; where the layer holds junk over the word ("[miesiąc | opowiezany ema"), the word
   // DocCloak read is added.
@@ -318,6 +355,8 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], pageIndex: num
     }
     if (words.length > 0) out.push(words);
   }
+  // When pdf.js returned glyph IDs, the actual native glyphs are in ownRuns.
+  if (record.ocrFallback && !coversNativeText(record.ownRuns ?? runs, pageIndex, out)) return null;
   return { page: pageIndex, lines: out };
 }
 
