@@ -88,7 +88,8 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
     const pages = res.model.pages.filter((p) => !p.hostile);
     const needsWholePage = (p: PageRecord) => p.ocrFallback === 'needed' || (p.info.imageOnly && !p.info.ocrText);
     const wholePages = pages.filter((p) => ocrImagePages && needsWholePage(p)).map((p) => p.index);
-    const checked = pages.filter((p) => checkCoverage && !needsWholePage(p) && (p.info.ocrText || p.info.hasImages)).map((p) => p.index);
+    const hasImageText = (p: PageRecord) => p.info.ocrText || (p.info.hasImages && !p.info.imageOnly);
+    const checked = pages.filter((p) => checkCoverage && !wholePages.includes(p.index) && hasImageText(p)).map((p) => p.index);
     const total = wholePages.length + (options.recognizeText ? checked.length : 0);
     let done = 0;
     const progress = (): void => options.onOcrProgress?.(done, total);
@@ -105,8 +106,11 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
       }
       done++;
       progress();
+      // An undecodable page the OCR could not replace stays as it was read: its images are still checked.
+      const record = res.model.pages[index];
+      if (record.ocrFallback && !readPages.has(index) && checkCoverage && hasImageText(record)) await check(index, false);
     };
-    const check = async (index: number): Promise<void> => {
+    const check = async (index: number, counted = true): Promise<void> => {
       const page = res.pages[index];
       try {
         const rendered = await oracle.render(index, COVERAGE_DPI / 72, options.canvasFactory);
@@ -125,7 +129,7 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
         // No canvas in this host (Node without a factory), or the host OCR failed: the page keeps
         // what its own layer has.
       }
-      if (options.recognizeText) {
+      if (options.recognizeText && counted) {
         done++;
         progress();
       }
@@ -283,7 +287,8 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], record: PageRe
     const words = read.flatMap((l) => l.words).filter((w) => letters(w.text).length >= 2);
     const sure = words.filter((w) => (w.confidence ?? 100) >= MIN_WHOLE_PAGE_CONFIDENCE).length;
     // A picture may be noise. An undecodable page is known to contain text, even a single name.
-    const shortText = record.ocrFallback && words.length < MIN_WHOLE_PAGE_WORDS
+    const visibleText = (record.ownRuns ?? runs).some((r) => r.page === pageIndex && r.renderMode !== 3 && r.glyphs.length > 0);
+    const shortText = record.ocrFallback && visibleText && words.length < MIN_WHOLE_PAGE_WORDS
       && words.some((w) => (w.confidence ?? 0) >= MIN_SHORT_TEXT_CONFIDENCE);
     if (sure < MIN_WHOLE_PAGE_WORDS && !shortText) return null;
   }
@@ -361,7 +366,12 @@ async function readText(oracle: OracleDocument, runs: GlyphRun[], record: PageRe
   for (const line of read) addLine(line, initial);
   if (record.ocrFallback) {
     // When pdf.js returned glyph IDs, the actual native glyphs are in ownRuns.
-    const native = (record.ownRuns ?? runs).filter((r) => r.page === pageIndex && !r.hidden);
+    const own = (record.ownRuns ?? runs).filter((r) => r.page === pageIndex);
+    // Text the walker has no runs for (a stream left out, a font the page does not declare) and text in
+    // pattern cells or soft masks cannot be checked against the OCR: the page stays blocked.
+    if (record.partialWalk || record.issues.some((issue) => issue.includes('unknown font')) || own.some((r) => r.space)) return null;
+    // Only render mode 3 is invisible by construction; white, transparent or covered text may still show.
+    const native = own.filter((r) => r.renderMode !== 3);
     if (!coversNativeText(native, out)) return null;
 
     // Unmapped glyphs have no spelling to compare. Require a word at each visible location.
