@@ -114,8 +114,8 @@ export async function readPdf(input: PdfInput, options: PdfReadOptions = {}): Pr
         // A hidden page number over a footer image sets ocrText even on a native text page.
         // Include native glyphs in both the coverage check and word deduplication on mixed pages.
         const allText = !page.imageOnly;
-        const { boxes, emPx } = ocrGlyphBoxes(res.runs, index, rendered.transform, allText);
-        const lines = findTextWithoutOcr(rendered.canvas.getImageData(), rendered.widthPx, rendered.heightPx, boxes, emPx);
+        const { boxes, emPx, nativeEm } = ocrGlyphBoxes(res.runs, index, rendered.transform, allText);
+        const lines = findTextWithoutOcr(rendered.canvas.getImageData(), rendered.widthPx, rendered.heightPx, boxes, emPx, nativeEm);
         if (lines.length > 0) {
           missing.set(index, lines.length);
           if (options.recognizeText) {
